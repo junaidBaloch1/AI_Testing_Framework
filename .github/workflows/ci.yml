@@ -1,0 +1,206 @@
+name: Shopify AI Testing Framework
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      requirement_file:
+        description: "Requirement document path"
+        default: "requirements/shopify_store_requirements.md"
+
+env:
+  OLLAMA_BASE_URL: http://localhost:11434
+  PLANNER_MODEL: qwen2.5-coder:3b
+  GENERATOR_MODEL: qwen2.5-coder:3b
+  HEALER_MODEL: qwen2.5-coder:3b
+  SHOPIFY_BASE_URL: ${{ secrets.SHOPIFY_BASE_URL }}
+  SHOPIFY_ADMIN_EMAIL: ${{ secrets.SHOPIFY_ADMIN_EMAIL }}
+  SHOPIFY_ADMIN_PASSWORD: ${{ secrets.SHOPIFY_ADMIN_PASSWORD }}
+  MYSQL_HOST: 127.0.0.1
+  MYSQL_PORT: 3306
+  MYSQL_USER: root
+  MYSQL_PASSWORD: secret
+  MYSQL_DATABASE: shopify_healer
+  # DOM crawler always headless in CI; timeout slightly longer for cold starts
+  DOM_CRAWLER_HEADLESS: true
+  DOM_CRAWLER_TIMEOUT_MS: 20000
+
+jobs:
+  # ── Step 1: Planner ──────────────────────────────────────────────────────
+  plan:
+    name: "Step 1 — Planner Agent"
+    runs-on: ubuntu-latest
+    outputs:
+      plan_file: ${{ steps.planner.outputs.plan_file }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ollama + pull model
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          ollama serve &
+          sleep 8
+          ollama pull qwen2.5-coder:3b
+
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip }
+
+      - run: pip install -r requirements.txt
+
+      - name: Run Planner
+        id: planner
+        run: |
+          python run_planner.py \
+            --file ${{ github.event.inputs.requirement_file || 'requirements/shopify_store_requirements.md' }} \
+            --output test_plans --log-level INFO
+          PLAN=$(ls test_plans/*.json | head -1)
+          echo "plan_file=$PLAN" >> $GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-plan-${{ github.run_id }}
+          path: test_plans/
+          retention-days: 30
+
+  # ── Step 2: Generator (DOM-aware) ────────────────────────────────────────
+  generate:
+    name: "Step 2 — Generator Agent (DOM-aware)"
+    needs: plan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ollama + pull model
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          ollama serve &
+          sleep 8
+          ollama pull qwen2.5-coder:3b
+
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip }
+
+      - run: |
+          pip install -r requirements.txt
+          # Install Chromium for DOM crawling (headless)
+          playwright install chromium --with-deps
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: test-plan-${{ github.run_id }}
+          path: test_plans/
+
+      - name: Run Generator (with DOM crawling)
+        run: |
+          PLAN=$(ls test_plans/*.json | head -1)
+          python run_generator.py --plan "$PLAN" --output tests/generated
+        # DOM crawling is ON by default when SHOPIFY_BASE_URL is set.
+        # Add --no-dom-crawl flag here if you want to skip it in CI.
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: generated-tests-${{ github.run_id }}
+          path: tests/generated/
+          retention-days: 30
+
+  # ── Step 3: Execute ───────────────────────────────────────────────────────
+  test:
+    name: "Step 3 — Playwright Tests"
+    needs: generate
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+          MYSQL_DATABASE: shopify_healer
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=10s --health-timeout=5s --health-retries=5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip }
+
+      - run: |
+          pip install -r requirements.txt
+          playwright install chromium --with-deps
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: generated-tests-${{ github.run_id }}
+          path: tests/generated/
+
+      - name: Run Tests
+        run: |
+          pytest tests/generated/ \
+            --alluredir=reports/allure \
+            --tb=short -v \
+            --log-file=reports/pytest_output.log || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ github.run_id }}
+          path: |
+            reports/allure/
+            reports/pytest_output.log
+          retention-days: 30
+
+  # ── Step 4: Healer ────────────────────────────────────────────────────────
+  heal:
+    name: "Step 4 — Healer Agent"
+    needs: test
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+          MYSQL_DATABASE: shopify_healer
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=10s --health-timeout=5s --health-retries=5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ollama + pull model
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          ollama serve &
+          sleep 8
+          ollama pull qwen2.5-coder:3b
+
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip }
+
+      - run: pip install -r requirements.txt
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: test-results-${{ github.run_id }}
+          path: reports/
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: generated-tests-${{ github.run_id }}
+          path: tests/generated/
+
+      - name: Run Healer
+        run: |
+          python run_healer.py \
+            --log reports/pytest_output.log \
+            --reports-dir reports/healer
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: healer-reports-${{ github.run_id }}
+          path: |
+            reports/healer/
+            tests/generated/
+          retention-days: 30
